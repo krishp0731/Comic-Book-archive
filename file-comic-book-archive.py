@@ -26,46 +26,113 @@ import os, sys, tarfile, tempfile, zipfile
 import xml.etree.ElementTree as ET
 def thumbnail_cbz(procedure, file, thumb_size, args, data):
     tempdir = tempfile.mkdtemp('gimp-plugin-comic-book-archive')
+    tmp = None
+
     try:
         cbaffFile = zipfile.ZipFile(file.peek_path())
     except (OSError, zipfile.BadZipFile) as error:
         print(f"Could not open CBZ thumbnail archive: {error}")
+        os.rmdir(tempdir)
         return None
 
-    file_info_list = cbaffFile.infolist()
-    filename = ''
-
-    for file_info in file_info_list:
-        if file_info.filename.lower().endswith(('.jpg', '.jpeg', '.png', '.tiff', '.gif', '.bmp')):
-            filename = file_info.filename
-            break
-
-    if not filename:
-        print("No supported images found in archive")
-        return None
-
-    tmp = os.path.join(tempdir, 'tmp-' + os.path.basename(filename))
-    with open(tmp, 'wb') as fid:
-        fid.write(cbaffFile.read(filename))
-
-    thumb_file = Gio.file_new_for_path(tmp)
     try:
-        img = Gimp.file_load(Gimp.RunMode.NONINTERACTIVE, thumb_file)
-    except Exception as error:
-       print(f"Could not load thumbnail image {filename}: {error}")
-       os.remove(tmp)
-       os.rmdir(tempdir)
-       cbaffFile.close()
-       return None
-    os.remove(tmp)
-    os.rmdir(tempdir)
-    
+        file_info_list = cbaffFile.infolist()
+        filename = None
+
+        for file_info in file_info_list:
+            if not file_info.is_dir() and file_info.filename.lower().endswith(('.jpg', '.jpeg', '.png', '.tiff', '.gif', '.bmp')):
+                filename = file_info.filename
+                break
+
+        if filename is None:
+            print("No supported images found in archive")
+            return None
+
+        tmp = os.path.join(tempdir, 'tmp-' + os.path.basename(filename))
+
+        with open(tmp, 'wb') as fid:
+            fid.write(cbaffFile.read(filename))
+
+        thumb_file = Gio.file_new_for_path(tmp)
+
+        try:
+            img = Gimp.file_load(Gimp.RunMode.NONINTERACTIVE, thumb_file)
+        except Exception as error:
+            print(f"Could not load thumbnail image {filename}: {error}")
+            return None
+
+        return Gimp.ValueArray.new_from_values([
+            GObject.Value(Gimp.PDBStatusType, Gimp.PDBStatusType.SUCCESS),
+            GObject.Value(Gimp.Image, img)
+        ])
+
+    finally:
+        cbaffFile.close()
+
+        if tmp and os.path.exists(tmp):
+            os.remove(tmp)
+
+        os.rmdir(tempdir)
 
 
-    return Gimp.ValueArray.new_from_values([
-        GObject.Value(Gimp.PDBStatusType, Gimp.PDBStatusType.SUCCESS),
-        GObject.Value(Gimp.Image, img)
-    ])
+
+def thumbnail_cbt(procedure, file, thumb_size, args, data):
+    tempdir = tempfile.mkdtemp('gimp-plugin-comic-book-archive')
+    tmp = None
+
+    try:
+        cbaffFile = tarfile.open(file.peek_path(), 'r:*')
+    except (OSError, tarfile.TarError) as error:
+        print(f"Could not open CBT thumbnail archive: {error}")
+        os.rmdir(tempdir)
+        return None
+
+    try:
+        file_info_list = cbaffFile.getmembers()
+        filename = None
+
+        for file_info in file_info_list:
+            if file_info.isfile() and file_info.name.lower().endswith(('.jpg', '.jpeg', '.png', '.tiff', '.gif', '.bmp')):
+                filename = file_info
+                break
+
+        if filename is None:
+            print("No supported images found in archive")
+            return None
+
+        extracted_file = cbaffFile.extractfile(filename)
+
+        if extracted_file is None:
+            print(f"Could not read thumbnail image: {filename.name}")
+            return None
+
+        tmp = os.path.join(tempdir, 'tmp-' + os.path.basename(filename.name))
+
+        with extracted_file:
+            with open(tmp, 'wb') as fid:
+                fid.write(extracted_file.read())
+
+        thumb_file = Gio.file_new_for_path(tmp)
+
+        try:
+            img = Gimp.file_load(Gimp.RunMode.NONINTERACTIVE, thumb_file)
+        except Exception as error:
+            print(f"Could not load thumbnail image {filename.name}: {error}")
+            return None
+
+        return Gimp.ValueArray.new_from_values([
+            GObject.Value(Gimp.PDBStatusType, Gimp.PDBStatusType.SUCCESS),
+            GObject.Value(Gimp.Image, img)
+        ])
+
+    finally:
+        cbaffFile.close()
+
+        if tmp and os.path.exists(tmp):
+            os.remove(tmp)
+
+        os.rmdir(tempdir)
+
 
 #Wrapper function that passes the Zipfile object to load_image()
 def load_cbz(procedure, run_mode, file, metadata, flags, config, data):
@@ -82,7 +149,7 @@ def load_cbz(procedure, run_mode, file, metadata, flags, config, data):
 #Wrapper function that passes the Tarfile object to load_image()
 def load_cbt(procedure, run_mode, file, metadata, flags, config, data):
     try:
-        compression = tarfile.open(file.peek_path(), 'r')
+        compression = tarfile.open(file.peek_path(), 'r:*')
     except (OSError, tarfile.TarError) as error:
         print(f"Could not open CBT archive: {error}")
         return procedure.new_return_values(
@@ -90,11 +157,19 @@ def load_cbt(procedure, run_mode, file, metadata, flags, config, data):
             GLib.Error()
         )
     return load_image(procedure, run_mode, file, metadata, flags, config, data, compression)
+def remove_temp_directory(tempdir):
+    for name in os.listdir(tempdir):
+        path = os.path.join(tempdir, name)
 
+        if os.path.isdir(path):
+            remove_temp_directory(path)
+        else:
+            os.remove(path)
+
+    os.rmdir(tempdir)
 #Function that actually loads the Comic Book Archive file
 def load_image(procedure, run_mode, file, metadata, flags, config, data, compression):
     #Making a temporary folder to unzip the .cbz/.cbt files to
-    tempdir = tempfile.mkdtemp('gimp-plugin-comic-book-archive')
 
     #List of all files in the .cbz/.cbt file
     # isinstance() is used to determine what file format we're loading
@@ -108,27 +183,28 @@ def load_image(procedure, run_mode, file, metadata, flags, config, data, compres
             Gimp.PDBStatusType.EXECUTION_ERROR,
             GLib.Error()
         ), flags
+    tempdir = tempfile.mkdtemp('gimp-plugin-comic-book-archive')
     layer_names = []
     
 
     # Valid file endings
     extensions = ['jpg', 'jpeg', 'png', 'tiff', 'gif', 'bmp']
     # Loop through all files
-    #TODO: Is there a way to sort these so we load the image in order?
     for file_info in file_info_list:
         filename = ""
-        if (isinstance(compression, zipfile.ZipFile)):
-            filename = file_info.filename
-        elif (isinstance(compression, tarfile.TarFile)):
-            filename = file_info.name
 
-        # Check if the end with a valid extension
-        # TODO: Verify this actually does filter valid files
-        if os.path.splitext(filename)[1].lower().lstrip('.') in extensions:
-            # Add the name to a list to use later
+        if isinstance(compression, zipfile.ZipFile):
+            filename = file_info.filename
+            is_file = not file_info.is_dir()
+
+        elif isinstance(compression, tarfile.TarFile):
+            filename = file_info.name
+            is_file = file_info.isfile()
+
+        # Check if it is a supported image file
+        if is_file and os.path.splitext(filename)[1].lower().lstrip('.') in extensions:
             layer_names.append(filename)
-        else:
-            print("Unsupported layer format")
+
     layer_names.sort()
     
     
@@ -204,7 +280,8 @@ def load_image(procedure, run_mode, file, metadata, flags, config, data, compres
     img.resize(w, h, 0, 0)
 
     #Delete the temporary folder
-    os.rmdir(tempdir)
+    remove_temp_directory(tempdir)
+
     #Finally, send the completed image to the software to be drawn on the screen
     return Gimp.ValueArray.new_from_values([
         GObject.Value(Gimp.PDBStatusType, Gimp.PDBStatusType.SUCCESS),
@@ -398,6 +475,7 @@ class FileComicBookArchive(Gimp.PlugIn):
     def do_query_procedures(self):
         return ['file-cbz-thumb',
                 'file-cbz-load',
+                'file-cbt-thumb',
                 'file-cbt-load',
                 'file-cbz-save',
                 'file-cbt-save'] #save query created
@@ -424,7 +502,7 @@ class FileComicBookArchive(Gimp.PlugIn):
                                         name)
             procedure.set_mime_types("application/vnd.comicbook+tar");
             procedure.set_extensions("cbt");
-            #procedure.set_thumbnail_loader('file-cbz-thumb');
+            procedure.set_thumbnail_loader('file-cbt-thumb')
         elif name == 'file-cbz-save':
             procedure = Gimp.ExportProcedure.new(self, name,
                                                Gimp.PDBProcType.PLUGIN,
@@ -522,7 +600,19 @@ class FileComicBookArchive(Gimp.PlugIn):
             procedure.set_attribution('<Krish Patel>',  # author
                                       '<Krish Patel>',  # copyright
                                       '2026')  # year
+        elif name == 'file-cbt-thumb':
+            procedure = Gimp.ThumbnailProcedure.new(self, name,
+                                                    Gimp.PDBProcType.PLUGIN,
+                                                    thumbnail_cbt, None)
+            procedure.set_documentation('loads a thumbnail from a Comic Book Archive (.cbt) file',
+                                        'loads a thumbnail from a Comic Book Archive (.cbt) file',
+                                        name)
 
+            procedure.set_attribution('<Krish Patel>',  # author
+                                      '<Krish Patel>',  # copyright
+                                      '2026')  # year
+            
+        
         return procedure
 
 
